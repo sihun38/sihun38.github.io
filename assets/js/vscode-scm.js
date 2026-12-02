@@ -1302,6 +1302,322 @@
     });
   }
 
+  /* ---------- image resize on the rendered page (owner only) ---------- */
+
+  var IMAGE_MIN_WIDTH = 40;
+
+  function escapeRegExp(text) {
+    return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function buildSizeAttributeList(existing, width) {
+    var rest = String(existing || '')
+      .replace(/^\{:\s*/, '')
+      .replace(/\s*\}$/, '')
+      .replace(/\b(width|height)\s*=\s*("[^"]*"|'[^']*'|[^\s"'}]+)/g, '')
+      .trim()
+      .replace(/\s+/g, ' ');
+    var parts = [];
+    if (width) {
+      parts.push('width="' + width + '"');
+    }
+    if (rest) {
+      parts.push(rest);
+    }
+    return parts.length ? '{: ' + parts.join(' ') + '}' : '';
+  }
+
+  /* rewrites the size of the n-th ![..](src) in a markdown text; null when not found */
+  function setImageWidthInMarkdown(text, src, occurrence, width) {
+    var candidates = [src];
+    try {
+      candidates.push(decodeURI(src), encodeURI(decodeURI(src)));
+    } catch (error) {
+      /* malformed uri: keep the raw value only */
+    }
+    for (var i = 0; i < candidates.length; i += 1) {
+      var pattern = new RegExp(
+        '(!\\[[^\\]\\n]*\\]\\(\\s*<?' + escapeRegExp(candidates[i]) + '>?(?:\\s+(?:"[^"\\n]*"|\'[^\'\\n]*\'))?\\s*\\))(\\{:[^}\\n]*\\})?',
+        'g'
+      );
+      var count = -1;
+      var found = false;
+      var result = text.replace(pattern, function (whole, image, attributeList) {
+        count += 1;
+        if (count !== occurrence) {
+          return whole;
+        }
+        found = true;
+        return image + buildSizeAttributeList(attributeList, width);
+      });
+      if (found) {
+        return result;
+      }
+    }
+    return null;
+  }
+
+  function getImageOccurrence(image) {
+    var src = image.getAttribute('src');
+    var sameSource = Array.prototype.filter.call(document.querySelectorAll('#md img'), function (node) {
+      return node.getAttribute('src') === src;
+    });
+    return sameSource.indexOf(image);
+  }
+
+  function loadEditableSource(context, path) {
+    return fetchFile(context.repo, path).then(function (file) {
+      var secretApi = getSecretApi();
+      var cipher = window.vsblogSecret ? window.vsblogSecret.readCipherFromFile(file.content) : null;
+      if (!cipher) {
+        return { file: file, text: file.content, password: null };
+      }
+      if (!secretApi) {
+        throw new Error('이 브라우저에서는 비밀글을 수정할 수 없어.');
+      }
+      var remembered = secretApi.getUnlockedPassword(path);
+      var passwordPromise = remembered ? Promise.resolve(remembered) : openQuickInput({ title: '비밀글 비밀번호', password: true });
+      return passwordPromise.then(function (password) {
+        if (!password) {
+          return null;
+        }
+        return secretApi.decryptText(cipher, password).then(function (plaintext) {
+          return { file: file, text: plaintext, password: password };
+        });
+      });
+    });
+  }
+
+  function saveImageWidth(context, image, width) {
+    var terminal = context.terminal;
+    var path = context.siteData.page && context.siteData.page.path;
+    if (!path) {
+      return Promise.reject(new Error('이 페이지는 원본 파일을 찾을 수 없어.'));
+    }
+    var src = image.getAttribute('src');
+    var occurrence = getImageOccurrence(image);
+    setBusy(true);
+    return loadEditableSource(context, path)
+      .then(function (source) {
+        if (!source) {
+          return null;
+        }
+        var updated = setImageWidthInMarkdown(source.text, src, occurrence, width);
+        if (updated === null) {
+          throw new Error('원본에서 이 이미지를 못 찾았어. HTML로 넣은 이미지는 편집기에서 직접 고쳐 줘.');
+        }
+        var contentPromise = source.password
+          ? window.vsblogSecret.buildEncryptedFile(updated, source.password)
+          : Promise.resolve(updated);
+        return contentPromise.then(function (content) {
+          var message = 'post: resize image in ' + getFileName(path);
+          return putFile(context.repo, path, content, source.file.sha, message).then(function (result) {
+            terminal.printLine([terminal.createSpan('[' + state.branch + ' ' + String(result.commit.sha).slice(0, 7) + '] ', 'term-ok'), message]);
+            return true;
+          });
+        });
+      })
+      .then(function (saved) {
+        setBusy(false);
+        return saved;
+      }, function (error) {
+        setBusy(false);
+        throw error;
+      });
+  }
+
+  function createResizeControls() {
+    var handle = document.createElement('div');
+    handle.className = 'img-resize-handle';
+    handle.title = '드래그해서 크기 조절';
+    handle.hidden = true;
+
+    var label = document.createElement('div');
+    label.className = 'img-resize-label';
+    label.hidden = true;
+
+    var bar = document.createElement('div');
+    bar.className = 'img-resize-bar';
+    bar.hidden = true;
+    var saveButton = createEditorButton('저장', 'file-editor__btn--primary');
+    var resetButton = createEditorButton('원래 크기');
+    var cancelButton = createEditorButton('취소');
+    bar.appendChild(saveButton);
+    bar.appendChild(resetButton);
+    bar.appendChild(cancelButton);
+
+    document.body.appendChild(handle);
+    document.body.appendChild(label);
+    document.body.appendChild(bar);
+    return { handle: handle, label: label, bar: bar, saveButton: saveButton, resetButton: resetButton, cancelButton: cancelButton };
+  }
+
+  function placeAtImageCorner(node, image, offsetX, offsetY) {
+    var box = image.getBoundingClientRect();
+    node.style.left = Math.round(box.right + offsetX) + 'px';
+    node.style.top = Math.round(box.bottom + offsetY) + 'px';
+  }
+
+  function initImageResize(context) {
+    var controls = createResizeControls();
+    var ideNode = document.getElementById('ide');
+    var session = null; /* { image, originalStyle, originalAttr, width, dragging, startX, startWidth } */
+    var hoverImage = null;
+
+    function canResize() {
+      return state.isOwner && !document.querySelector('.file-editor');
+    }
+
+    function showHandle(image) {
+      hoverImage = image;
+      controls.handle.hidden = false;
+      placeAtImageCorner(controls.handle, image, -14, -14);
+    }
+
+    function hideHandle() {
+      if (!session) {
+        controls.handle.hidden = true;
+        hoverImage = null;
+      }
+    }
+
+    function showBar() {
+      controls.bar.hidden = false;
+      placeAtImageCorner(controls.bar, session.image, -controls.bar.offsetWidth, 8);
+    }
+
+    function endSession(keepWidth) {
+      if (!session) {
+        return;
+      }
+      if (!keepWidth) {
+        session.image.style.width = session.originalStyle;
+      }
+      controls.bar.hidden = true;
+      controls.label.hidden = true;
+      controls.handle.hidden = true;
+      ideNode.classList.remove('is-image-resizing');
+      session = null;
+      if (window.vsblog && window.vsblog.refreshZoomableImages) {
+        window.vsblog.refreshZoomableImages();
+      }
+    }
+
+    function commit(width) {
+      var image = session.image;
+      controls.saveButton.disabled = true;
+      controls.resetButton.disabled = true;
+      saveImageWidth(context, image, width)
+        .then(function (saved) {
+          if (!saved) {
+            endSession(false);
+            return;
+          }
+          if (width) {
+            image.setAttribute('width', String(width));
+          } else {
+            image.removeAttribute('width');
+          }
+          image.style.width = '';
+          endSession(true);
+          if (window.vsblog && window.vsblog.showToast) {
+            window.vsblog.showToast('이미지 크기를 저장했어 · ' + PAGES_DELAY_NOTE);
+          }
+        })
+        .catch(function (error) {
+          context.terminal.printError('resize 실패: ' + error.message);
+          window.alert('이미지 크기 저장 실패\n' + error.message);
+          endSession(false);
+        })
+        .then(function () {
+          controls.saveButton.disabled = false;
+          controls.resetButton.disabled = false;
+        });
+    }
+
+    document.addEventListener('mouseover', function (event) {
+      if (session || !canResize()) {
+        return;
+      }
+      var image = event.target.closest('#md img');
+      if (image) {
+        showHandle(image);
+      } else if (!event.target.closest('.img-resize-handle')) {
+        hideHandle();
+      }
+    });
+
+    controls.handle.addEventListener('pointerdown', function (event) {
+      if (!hoverImage || !canResize()) {
+        return;
+      }
+      event.preventDefault();
+      var markdownNode = document.getElementById('md');
+      session = session || {
+        image: hoverImage,
+        originalStyle: hoverImage.style.width,
+        width: hoverImage.getBoundingClientRect().width
+      };
+      session.dragging = true;
+      session.startX = event.clientX;
+      session.startWidth = session.image.getBoundingClientRect().width;
+      session.maxWidth = markdownNode ? markdownNode.clientWidth : window.innerWidth;
+      controls.bar.hidden = true;
+      controls.label.hidden = false;
+      ideNode.classList.add('is-image-resizing');
+      controls.handle.setPointerCapture(event.pointerId);
+    });
+
+    controls.handle.addEventListener('pointermove', function (event) {
+      if (!session || !session.dragging) {
+        return;
+      }
+      var width = Math.round(Math.min(session.maxWidth, Math.max(IMAGE_MIN_WIDTH, session.startWidth + event.clientX - session.startX)));
+      session.width = width;
+      session.image.style.width = width + 'px';
+      controls.label.textContent = width + 'px';
+      placeAtImageCorner(controls.handle, session.image, -14, -14);
+      placeAtImageCorner(controls.label, session.image, -controls.label.offsetWidth - 20, -30);
+    });
+
+    controls.handle.addEventListener('pointerup', function (event) {
+      if (!session) {
+        return;
+      }
+      controls.handle.releasePointerCapture(event.pointerId);
+      session.dragging = false;
+      showBar();
+    });
+
+    controls.saveButton.addEventListener('click', function () {
+      if (session) {
+        commit(session.width);
+      }
+    });
+    controls.resetButton.addEventListener('click', function () {
+      if (session) {
+        commit(null);
+      }
+    });
+    controls.cancelButton.addEventListener('click', function () {
+      endSession(false);
+    });
+
+    var editorNode = document.getElementById('editor');
+    if (editorNode) {
+      editorNode.addEventListener('scroll', function () {
+        if (session) {
+          placeAtImageCorner(controls.handle, session.image, -14, -14);
+          if (!controls.bar.hidden) {
+            showBar();
+          }
+        } else {
+          hideHandle();
+        }
+      }, { passive: true });
+    }
+  }
+
   /* used by vscode.js when a missing [[wikilink]] is clicked */
   function createFromWikilink(context, name, folderSlug) {
     var terminal = context.terminal;
@@ -1362,6 +1678,7 @@
 
     bindStatusBadge(context);
     exposeScmApi(context);
+    initImageResize(context);
   }
 
   if (window.vsblog) {

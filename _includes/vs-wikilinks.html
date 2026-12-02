@@ -1,6 +1,6 @@
 {%- comment -%}
   Prints the [[targets]] found in include.source as JSON strings, comma separated.
-  - [[name]] and [[name|label]] are accepted
+  - [[name]], [[name|label]] and [[name\|label]] (safe in kramdown) are accepted
   - ignored: target starting with a space (bash: [[ -f file ]]), with a line break,
     longer than 80 chars, or inside code (<code>…</code> in HTML, `…` / ``` in Markdown)
   include.source may be rendered HTML or raw Markdown, depending on build order.
@@ -8,6 +8,7 @@
 {%- capture wl_newline %}
 {% endcapture -%}
 {%- capture wl_escaped_tick %}\`{% endcapture -%}
+{%- capture wl_backslash %}\{% endcapture -%}
 {%- assign wl_parts = include.source | split: '[[' -%}
 {%- assign wl_first = true -%}
 {%- assign wl_code_depth = 0 -%}
@@ -20,6 +21,8 @@
 {%- if wl_code_depth <= 0 and wl_tick_parity == 0 and wl_part contains ']]' -%}
 {%- assign wl_raw = wl_part | split: ']]' | first -%}
 {%- assign wl_target = wl_raw | split: '|' | first -%}
+{%- assign wl_target_last = wl_target | slice: -1 -%}
+{%- if wl_target_last == wl_backslash -%}{%- assign wl_target_size = wl_target.size | minus: 1 -%}{%- assign wl_target = wl_target | slice: 0, wl_target_size -%}{%- endif -%}
 {%- assign wl_head = wl_target | slice: 0 -%}
 {%- if wl_target.size > 0 and wl_target.size <= 80 and wl_head != ' ' and wl_head != '[' -%}
 {%- unless wl_target contains wl_newline -%}

@@ -461,7 +461,7 @@
   /* ---------- wikilinks: [[name]] / [[name|label]] ---------- */
 
   var linkIndex = null;
-  var WIKILINK_PATTERN = /\[\[([^\[\]|\n]{1,80}?)(?:\|([^\[\]\n]{1,80}?))?\]\]/g;
+  var WIKILINK_PATTERN = /\[\[([^\[\]|\n]{1,80}?)\\?(?:\|([^\[\]\n]{1,80}?))?\]\]/g;
   var WIKILINK_SKIP_TAGS = ['CODE', 'PRE', 'A', 'SCRIPT', 'STYLE', 'TEXTAREA'];
 
   function normalizeLinkKey(text) {
@@ -637,7 +637,113 @@
     docNode.insertBefore(section, pager || null);
   }
 
+  /* ---------- images: {: width="..."} + click to zoom ---------- */
+
+  var ATTRIBUTE_LIST_PATTERN = /^\{:\s*([^}\n]*)\}/;
+  var ZOOM_MARGIN = 24;
+
+  function parseAttributeList(text) {
+    var attributes = { classes: [] };
+    var pattern = /(width|height)\s*=\s*("([^"]*)"|'([^']*)'|([^\s"']+))|\.([\w-]+)/g;
+    var match;
+    while ((match = pattern.exec(text)) !== null) {
+      if (match[6]) {
+        attributes.classes.push(match[6]);
+      } else {
+        attributes[match[1]] = match[3] || match[4] || match[5] || '';
+      }
+    }
+    return attributes;
+  }
+
+  function isSafeSize(value) {
+    return /^\d{1,4}(px|%)?$/.test(String(value || ''));
+  }
+
+  /* kramdown already applies these at build time; this covers posts rendered in the browser (secret posts) */
+  function applyImageAttributeLists(markdownNode) {
+    markdownNode.querySelectorAll('img').forEach(function (image) {
+      var next = image.nextSibling;
+      if (!next || next.nodeType !== 3) {
+        return;
+      }
+      var match = ATTRIBUTE_LIST_PATTERN.exec(next.nodeValue);
+      if (!match) {
+        return;
+      }
+      var attributes = parseAttributeList(match[1]);
+      ['width', 'height'].forEach(function (name) {
+        if (isSafeSize(attributes[name])) {
+          image.setAttribute(name, attributes[name]);
+        }
+      });
+      attributes.classes.forEach(function (className) { image.classList.add(className); });
+      next.nodeValue = next.nodeValue.slice(match[0].length);
+    });
+  }
+
+  function markZoomableImage(image) {
+    function check() {
+      var shownWidth = image.getBoundingClientRect().width;
+      image.classList.toggle('is-zoomable', image.naturalWidth > shownWidth + ZOOM_MARGIN);
+    }
+    if (image.complete) {
+      check();
+    } else {
+      image.addEventListener('load', check, { once: true });
+    }
+    image.addEventListener('error', function () {
+      image.classList.add('is-broken');
+      image.alt = (image.alt || '') + ' (이미지를 불러오지 못했어요)';
+    }, { once: true });
+  }
+
+  function refreshZoomableImages() {
+    document.querySelectorAll('#md img').forEach(markZoomableImage);
+  }
+
+  function openImageZoom(image) {
+    var overlay = document.createElement('div');
+    overlay.className = 'image-zoom';
+    overlay.setAttribute('role', 'dialog');
+    var zoomed = document.createElement('img');
+    zoomed.src = image.currentSrc || image.src;
+    zoomed.alt = image.alt;
+    overlay.appendChild(zoomed);
+    if (image.alt) {
+      var caption = document.createElement('p');
+      caption.className = 'image-zoom__caption';
+      caption.textContent = image.alt;
+      overlay.appendChild(caption);
+    }
+    function close() {
+      overlay.remove();
+      document.removeEventListener('keydown', onKey);
+    }
+    function onKey(event) {
+      if (event.key === 'Escape') {
+        close();
+      }
+    }
+    overlay.addEventListener('click', close);
+    document.addEventListener('keydown', onKey);
+    document.body.appendChild(overlay);
+  }
+
+  function bindImageZoom() {
+    document.addEventListener('click', function (event) {
+      var image = event.target.closest('#md img.is-zoomable');
+      if (!image || image.closest('a') || document.getElementById('ide').classList.contains('is-image-resizing')) {
+        return;
+      }
+      openImageZoom(image);
+    });
+    window.addEventListener('resize', refreshZoomableImages);
+  }
+
   function enhanceMarkdown(markdownNode) {
+    applyImageAttributeLists(markdownNode);
+    markdownNode.querySelectorAll('img').forEach(markZoomableImage);
     renderWikilinks(markdownNode);
     addHeadingPrefixes(markdownNode);
     buildOutline(markdownNode);
@@ -1318,7 +1424,8 @@
       enhanceMarkdown: enhanceMarkdown,
       resolveWikilink: resolveWikilink,
       normalizeLinkKey: normalizeLinkKey,
-      showToast: showToast
+      showToast: showToast,
+      refreshZoomableImages: refreshZoomableImages
     };
     document.dispatchEvent(new CustomEvent('vsblog:ready', { detail: window.vsblog }));
   }
@@ -1350,6 +1457,7 @@
     initSidebarResize(ideNode);
     renderBacklinks(siteData);
     bindMissingWikilinks(siteData);
+    bindImageZoom();
     exposeApi(siteData, terminal);
   }
 
