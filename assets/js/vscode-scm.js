@@ -99,6 +99,16 @@
       sign + padNumber(Math.floor(absolute / 60)) + padNumber(absolute % 60);
   }
 
+  /* non-ASCII names (Korean etc.) become long %-encoded URLs, so they get a short ASCII id */
+  function needsShortPermalink(slug) {
+    return /[^\x20-\x7e]/.test(slug);
+  }
+
+  function createShortId(date) {
+    var random = Math.floor(Math.random() * 1296).toString(36);
+    return date.getTime().toString(36).slice(-6) + (random.length < 2 ? '0' + random : random);
+  }
+
   function normalizeSlug(text) {
     return String(text || '')
       .normalize('NFC')
@@ -726,7 +736,11 @@
         return null;
       }
       return secretApi.decryptText(cipher, password).then(function (plaintext) {
-        return { path: file.path, sha: file.sha, content: plaintext, secretPassword: password };
+        var publicPermalink = readFrontMatterLine(file.content, 'permalink');
+        var content = publicPermalink && !readFrontMatterLine(plaintext, 'permalink')
+          ? insertFrontMatterLine(plaintext, publicPermalink)
+          : plaintext;
+        return { path: file.path, sha: file.sha, content: content, secretPassword: password };
       });
     });
   }
@@ -1047,7 +1061,8 @@
       'date: ' + formatFrontMatterDate(now),
       'categories: [' + folder.title + ']',
       'tags: []'
-    ].concat(isSecret ? ['secret: true'] : []).concat([
+    ].concat(needsShortPermalink(slug) ? ['permalink: /posts/' + createShortId(now) + '/'] : [])
+      .concat(isSecret ? ['secret: true'] : []).concat([
       '---',
       '',
       '## ',
@@ -1086,6 +1101,154 @@
           terminal.printLine(terminal.createSpan('decrypted in browser — 저장하면 다시 암호화돼', 'term-warn'));
         }
         openFileEditor(context, file);
+      });
+  }
+
+  /* ---------- front matter line helpers ---------- */
+
+  var FRONT_MATTER_BLOCK = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
+
+  function readFrontMatterLine(text, key) {
+    var block = FRONT_MATTER_BLOCK.exec(text || '');
+    if (!block) {
+      return null;
+    }
+    var line = new RegExp('^' + key + ':.*$', 'm').exec(block[1]);
+    return line ? line[0] : null;
+  }
+
+  /* adds a line at the end of the front matter; null when there is no front matter */
+  function insertFrontMatterLine(text, line) {
+    var block = FRONT_MATTER_BLOCK.exec(text || '');
+    if (!block) {
+      return null;
+    }
+    var closingIndex = block[0].lastIndexOf('---');
+    var insertAt = closingIndex;
+    return text.slice(0, insertAt) + line + '\n' + text.slice(insertAt);
+  }
+
+  /* ---------- shorten: give existing non-ASCII posts a short permalink (one commit) ---------- */
+
+  function commitManyFiles(repo, changes, message) {
+    var branchRef = 'heads/' + encodeURIComponent(state.branch);
+    var parentSha;
+    var baseTreeSha;
+    return githubRequest('GET', gitPath(repo, 'ref/' + branchRef))
+      .then(function (ref) {
+        parentSha = ref.object.sha;
+        return githubRequest('GET', gitPath(repo, 'commits/' + parentSha));
+      })
+      .then(function (commit) {
+        baseTreeSha = commit.tree.sha;
+        return Promise.all(changes.map(function (change) {
+          return githubRequest('POST', gitPath(repo, 'blobs'), { content: encodeBase64Utf8(change.content), encoding: 'base64' })
+            .then(function (blob) {
+              return { path: change.path, mode: '100644', type: 'blob', sha: blob.sha };
+            });
+        }));
+      })
+      .then(function (entries) {
+        return githubRequest('POST', gitPath(repo, 'trees'), { base_tree: baseTreeSha, tree: entries });
+      })
+      .then(function (tree) {
+        return githubRequest('POST', gitPath(repo, 'commits'), { message: message, tree: tree.sha, parents: [parentSha] });
+      })
+      .then(function (newCommit) {
+        return githubRequest('PATCH', gitPath(repo, 'refs/' + branchRef), { sha: newCommit.sha }).then(function () {
+          return newCommit;
+        });
+      });
+  }
+
+  function createUniqueShortIds(count) {
+    var ids = [];
+    var now = new Date();
+    while (ids.length < count) {
+      var id = createShortId(new Date(now.getTime() + ids.length));
+      if (ids.indexOf(id) === -1) {
+        ids.push(id);
+      }
+    }
+    return ids;
+  }
+
+  function fetchShortenCandidates(context) {
+    var candidates = context.siteData.posts.filter(function (post) {
+      return post.path && needsShortPermalink(post.slug);
+    });
+    var chain = Promise.resolve([]);
+    candidates.forEach(function (post) {
+      chain = chain.then(function (found) {
+        return fetchFile(context.repo, post.path).then(function (file) {
+          if (!readFrontMatterLine(file.content, 'permalink') && FRONT_MATTER_BLOCK.test(file.content)) {
+            found.push({ post: post, file: file });
+          }
+          return found;
+        });
+      });
+    });
+    return chain;
+  }
+
+  function warnIfConfigMissing(context) {
+    var longUrls = context.siteData.posts.filter(function (post) {
+      return !needsShortPermalink(post.slug) && post.url.indexOf('/posts/') !== 0;
+    });
+    if (longUrls.length > 0) {
+      context.terminal.printLine(context.terminal.createSpan(
+        'note: 영어 이름 글 ' + longUrls.length + '개가 아직 긴 주소야. _config.yml에 permalink: /posts/:title/ 줄을 넣으면 자동으로 짧아져.',
+        'term-warn'
+      ));
+    }
+  }
+
+  function commandShorten(context) {
+    var terminal = context.terminal;
+    if (!requireOwner(terminal, 'shorten')) {
+      return null;
+    }
+    warnIfConfigMissing(context);
+    terminal.printLine(terminal.createSpan('한글 이름 글을 확인하는 중...', 'term-dim'));
+    var plan = [];
+    return fetchShortenCandidates(context)
+      .then(function (found) {
+        if (found.length === 0) {
+          terminal.printLine(terminal.createSpan('바꿀 글이 없어. 한글 이름 글은 모두 짧은 주소가 있어.', 'term-ok'));
+          return null;
+        }
+        var ids = createUniqueShortIds(found.length);
+        found.forEach(function (item, index) {
+          var line = 'permalink: /posts/' + ids[index] + '/';
+          plan.push({ path: item.file.path, content: insertFrontMatterLine(item.file.content, line), url: '/posts/' + ids[index] + '/', name: item.post.slug + '.md' });
+          terminal.printLine([
+            terminal.createSpan(item.post.slug + '.md', ''),
+            terminal.createSpan('  →  /posts/' + ids[index] + '/', 'term-key')
+          ]);
+        });
+        return openQuickInput({ title: found.length + '개 글의 주소를 위처럼 바꿀까? 바꾸려면 yes 입력 (예전 주소는 404가 돼)' });
+      })
+      .then(function (answer) {
+        if (plan.length === 0) {
+          return null;
+        }
+        if (!answer || answer.trim().toLowerCase() !== 'yes') {
+          terminal.printLine(terminal.createSpan('shorten cancelled', 'term-dim'));
+          return null;
+        }
+        setBusy(true);
+        var message = 'post: add short permalink to ' + plan.length + ' post' + (plan.length > 1 ? 's' : '');
+        return commitManyFiles(context.repo, plan, message).then(function (commit) {
+          terminal.printLine([terminal.createSpan('[' + state.branch + ' ' + String(commit.sha).slice(0, 7) + '] ', 'term-ok'), message]);
+          terminal.printLine(terminal.createSpan(' ' + PAGES_DELAY_NOTE, 'term-dim'));
+        });
+      })
+      .then(function (result) {
+        setBusy(false);
+        return result;
+      }, function (error) {
+        setBusy(false);
+        throw error;
       });
   }
 
@@ -1673,6 +1836,7 @@
     register('edit', function (args) { return commandEdit(context, args); }, 'edit [file]', '(소유자) 글 수정, 생략하면 지금 보는 글');
     register('rm', function (args) { return commandRm(context, args); }, 'rm <file>', '(소유자) 글 삭제');
     register('mv', function (args) { return commandMv(context, args); }, 'mv <file>', '(소유자) 파일 이름 바꾸기');
+    register('shorten', function () { return commandShorten(context); }, 'shorten', '(소유자) 한글 이름 글에 짧은 주소 붙이기');
     register('git', function (args) { return commandGit(context, args); }, 'git status|log', '브랜치 상태, 최근 커밋 보기');
     register('upload', function () { return commandUpload(context); }, 'upload', '(소유자) 이미지/PDF 올리기 (편집기에선 붙여넣기·드래그)');
 

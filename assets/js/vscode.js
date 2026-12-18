@@ -741,10 +741,76 @@
     window.addEventListener('resize', refreshZoomableImages);
   }
 
+  /* ---------- bare URLs -> links (kramdown does not autolink them) ---------- */
+
+  var BARE_URL_PATTERN = /\bhttps?:\/\/[^\s<>"'`]+/g;
+  var URL_TRAILING_PUNCTUATION = /[.,;:!?'"]+$/;
+
+  function trimUrlEnd(url) {
+    var trimmed = url.replace(URL_TRAILING_PUNCTUATION, '');
+    while (/[)\]}]$/.test(trimmed)) {
+      var closer = trimmed.slice(-1);
+      var opener = closer === ')' ? '(' : (closer === ']' ? '[' : '{');
+      if (trimmed.split(opener).length >= trimmed.split(closer).length) {
+        break;
+      }
+      trimmed = trimmed.slice(0, -1).replace(URL_TRAILING_PUNCTUATION, '');
+    }
+    return trimmed;
+  }
+
+  function createAutoLink(url) {
+    var link = document.createElement('a');
+    link.className = 'autolink';
+    link.href = url;
+    link.textContent = url;
+    if (url.indexOf(window.location.origin) !== 0) {
+      link.target = '_blank';
+      link.rel = 'noopener';
+    }
+    return link;
+  }
+
+  function linkifyTextNode(textNode) {
+    var text = textNode.nodeValue;
+    var fragment = document.createDocumentFragment();
+    var lastIndex = 0;
+    var match;
+    BARE_URL_PATTERN.lastIndex = 0;
+    while ((match = BARE_URL_PATTERN.exec(text)) !== null) {
+      var url = trimUrlEnd(match[0]);
+      if (url.length <= 'https://'.length) {
+        continue;
+      }
+      fragment.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+      fragment.appendChild(createAutoLink(url));
+      lastIndex = match.index + url.length;
+      BARE_URL_PATTERN.lastIndex = lastIndex;
+    }
+    if (lastIndex === 0) {
+      return;
+    }
+    fragment.appendChild(document.createTextNode(text.slice(lastIndex)));
+    textNode.parentNode.replaceChild(fragment, textNode);
+  }
+
+  function linkifyBareUrls(markdownNode) {
+    var walker = document.createTreeWalker(markdownNode, NodeFilter.SHOW_TEXT);
+    var targets = [];
+    var node;
+    while ((node = walker.nextNode())) {
+      if (/https?:\/\//.test(node.nodeValue) && !shouldSkipTextNode(node, markdownNode)) {
+        targets.push(node);
+      }
+    }
+    targets.forEach(linkifyTextNode);
+  }
+
   function enhanceMarkdown(markdownNode) {
     applyImageAttributeLists(markdownNode);
     markdownNode.querySelectorAll('img').forEach(markZoomableImage);
     renderWikilinks(markdownNode);
+    linkifyBareUrls(markdownNode);
     addHeadingPrefixes(markdownNode);
     buildOutline(markdownNode);
     enhanceCodeBlocks(markdownNode);

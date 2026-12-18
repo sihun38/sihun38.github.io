@@ -1233,3 +1233,6 @@ button.statusbar__item--accent:hover { background: #1a8ae6; }
 .ide.is-image-resizing { cursor: nwse-resize; user-select: none; }
 .ide.is-owner #md img { outline: 1px dashed transparent; outline-offset: 2px; }
 .ide.is-owner #md img:hover { outline-color: rgba(0, 120, 212, 0.6); }
+
+/* bare URLs turned into links */
+.md a.autolink { word-break: break-all; }

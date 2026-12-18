@@ -154,6 +154,7 @@
     }
     var dateLine = readFrontLine(parts.front, 'date');
     var categoriesLine = readFrontLine(parts.front, 'categories');
+    var permalinkLine = readFrontLine(parts.front, 'permalink');
     return encryptText(plaintext, password).then(function (cipher) {
       var lines = ['---', 'title: "' + PLACEHOLDER_TITLE + '"'];
       if (dateLine) {
@@ -161,6 +162,9 @@
       }
       if (categoriesLine) {
         lines.push(categoriesLine);
+      }
+      if (permalinkLine) {
+        lines.push(permalinkLine);
       }
       lines.push(
         'secret: true',
@@ -219,6 +223,7 @@
   function renderMarkdown(markedLibrary, markdown) {
     var parser = new markedLibrary.Marked({
       gfm: true,
+      breaks: true, /* same as kramdown hard_wrap: a single line break stays a line break */
       renderer: {
         code: function (token) {
           var language = String(token.lang || 'plaintext').split(/\s/)[0].replace(/[^\w-]/g, '') || 'plaintext';
