@@ -1236,3 +1236,6 @@ button.statusbar__item--accent:hover { background: #1a8ae6; }
 
 /* bare URLs turned into links */
 .md a.autolink { word-break: break-all; }
+
+/* a single line break in the editor stays a line break on the page */
+.md p { white-space: pre-line; }

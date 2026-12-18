@@ -806,7 +806,22 @@
     targets.forEach(linkifyTextNode);
   }
 
+  /* ---------- line breaks: show single newlines like the editor ---------- */
+
+  /* CSS (white-space: pre-line) shows the newline kramdown keeps inside <p>.
+     When a <br> is already there (kramdown hard_wrap, marked breaks), drop the newline after it
+     so the break is not shown twice. */
+  function removeNewlineAfterBreaks(markdownNode) {
+    markdownNode.querySelectorAll('p br').forEach(function (lineBreak) {
+      var next = lineBreak.nextSibling;
+      if (next && next.nodeType === 3 && next.nodeValue.charAt(0) === '\n') {
+        next.nodeValue = next.nodeValue.slice(1);
+      }
+    });
+  }
+
   function enhanceMarkdown(markdownNode) {
+    removeNewlineAfterBreaks(markdownNode);
     applyImageAttributeLists(markdownNode);
     markdownNode.querySelectorAll('img').forEach(markZoomableImage);
     renderWikilinks(markdownNode);
