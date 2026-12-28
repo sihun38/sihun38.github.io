@@ -1,7 +1,7 @@
 ---
 title: "Making ESP8266 Deauther"
 date: 2026-12-24 10:59:00 +0900
-categories: [블로그/기술문서]
+categories: [개발]
 tags: []
 ---
 
